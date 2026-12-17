@@ -271,15 +271,23 @@ export const uploadDocumentverify = async (
       resStatus(res, "false", "Business Id is required.");
       return;
     }
-    else if (!status) {
-      resStatus(res, "false", "Business Id is required.");
+    if (typeof status !== "boolean" && status !== "true" && status !== "false") {
+      resStatus(res, "false", "Status is required.");
       return;
     }
+    const isVerifiedStatus = status === true || status === "true";
     const business = await UserModel.findOne({ _id: businessId });
     if (business) {
+      const updateFields: Record<string, any> = {
+        documentVerified: isVerifiedStatus,
+        isVerified: isVerifiedStatus,
+      };
+      if (isVerifiedStatus) {
+        updateFields.otp = null;
+      }
       const updated = await UserModel.findOneAndUpdate(
         { _id: businessId },
-        { documentVerified: status },
+        updateFields,
         { new: true }
       );
       const ss = updated?.documentVerified

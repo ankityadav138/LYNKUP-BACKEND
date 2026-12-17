@@ -2034,11 +2034,11 @@ export const createOffer = async (
     ending_type,
     creator_requirement,
     engagement_rate,
+    collaboration_type = "milestone",
+    fixed_amount,
   } = req.body;
   const files = req.files;
   const mediaFiles = files ? files.map((file: any) => file.location) : [];
-  // const parsedLocation =
-  //   typeof address === "string" ? JSON.parse(address) : address;
   const parsedvalid = typeof valid === "string" ? JSON.parse(valid) : valid;
   const parsedLocations = typeof address === "string" ? JSON.parse(address) : address;
 
@@ -2052,17 +2052,67 @@ export const createOffer = async (
     coordinates: loc.coordinates,
     address: loc.address || "",
   }));
-  if (!name || !offer_type || !business_id) {
+
+  const rawBusinessId = Array.isArray(business_id) ? business_id[0] : business_id;
+  const trimmedBusinessId = typeof rawBusinessId === "string" ? rawBusinessId.trim() : "";
+  if (!name || !offer_type || !trimmedBusinessId) {
     resStatus(res, "false", "Name, offer_type, and business_id are required.");
+    return;
+  }
+  if (!mongoose.Types.ObjectId.isValid(trimmedBusinessId)) {
+    resStatus(res, "false", "Invalid business_id.");
     return;
   }
   if (!["visite", "delivery"].includes(offer_type)) {
     resStatus(res, "false", "offer_type must be 'visite' or 'delivery'.");
-    return
+    return;
   }
-  const startDate = new Date(parsedvalid.start);
-  const endDate = new Date(parsedvalid.end);
+  if (collaboration_type && !["milestone", "paid", "hosting"].includes(collaboration_type)) {
+    resStatus(res, "false", "collaboration_type must be 'milestone', 'paid', or 'hosting'.");
+    return;
+  }
+  if (collaboration_type === "paid" && (!fixed_amount || parseFloat(fixed_amount) <= 0)) {
+    resStatus(res, "false", "Fixed amount is required and must be greater than 0 for paid collaborations.");
+    return;
+  }
+
+  const originalFixedAmount = collaboration_type === "paid" ? parseFloat(fixed_amount) : 0;
+  const netFixedAmount = collaboration_type === "paid"
+    ? Math.round(originalFixedAmount * (1 - PLATFORM_COMMISSION_RATE))
+    : 0;
+
+  const baseOfferPayload: Record<string, any> = {
+    adminId,
+    name,
+    business_id: new mongoose.Types.ObjectId(trimmedBusinessId),
+    instagram_reel,
+    timeId,
+    tags,
+    address: locations,
+    min_follower,
+    ...(restro_type ? { restro_type } : {}),
+    hashtags,
+    content_delivery,
+    content_guidelines,
+    media: mediaFiles,
+    details: details || "",
+    offering: offering || "",
+    creator_requirement: creator_requirement || "",
+    offer_type,
+    offDays: typeof offDays === "string" ? JSON.parse(offDays) : offDays,
+    max_booking,
+    min_reach,
+    engagement_rate: engagement_rate ? Number(engagement_rate) : 0,
+    ending_type,
+    collaboration_type: collaboration_type || "milestone",
+    fixed_amount: netFixedAmount,
+    original_fixed_amount: originalFixedAmount,
+    locked_amount: 0,
+  };
+
   if (ending_type === "days") {
+    const startDate = new Date(parsedvalid?.start);
+    const endDate = new Date(parsedvalid?.end);
     if (isNaN(startDate.getTime()) || isNaN(endDate.getTime())) {
       resStatus(
         res,
@@ -2075,72 +2125,14 @@ export const createOffer = async (
       resStatus(res, "false", "Start date cannot be after end date.");
       return;
     }
-    const offer = await OfferModel.create({
-      adminId,
-      name,
-      business_id: business_id ? new mongoose.Types.ObjectId(business_id) : undefined,
-      instagram_reel,
-      timeId,
-      tags,
-      // address:{
-      //   type: parsedLocation.type,
-      //   coordinates: parsedLocation.coordinates,
-      //   address: parsedLocation.address,
-      // },
-      address: locations,
-      min_follower,
-      restro_type,
-      hashtags,
-      content_delivery,
-      content_guidelines,
-      media: mediaFiles,
-      details: details || "",
-      offering: offering || "",
-      creator_requirement: creator_requirement || "",
-      offer_type,
-      offDays: typeof offDays === "string" ? JSON.parse(offDays) : offDays,
-      max_booking,
-      min_reach,
-      engagement_rate: engagement_rate ? Number(engagement_rate) : 0,
-      valid: {
-        start: startDate,
-        end: endDate,
-      },
-      ending_type,
-    });
-    resStatusData(res, "success", "Offer created successfully", offer);
-  } else {
-    const offer = await OfferModel.create({
-      adminId,
-      name,
-      business_id: business_id ? new mongoose.Types.ObjectId(business_id) : undefined,
-      instagram_reel,
-      timeId,
-      tags,
-      restro_type,
-      hashtags,
-      // address:{
-      //   type: parsedLocation.type,
-      //   coordinates: parsedLocation.coordinates,
-      //   address: parsedLocation.address,
-      // },
-      address: locations,
-      content_delivery,
-      content_guidelines,
-      media: mediaFiles,
-      details: details || "",
-      creator_requirement: creator_requirement || "",
-      offering: offering || "",
-      offer_type,
-      offDays: typeof offDays === "string" ? JSON.parse(offDays) : offDays,
-      max_booking,
-      min_follower,
-      min_reach,
-      engagement_rate: engagement_rate ? Number(engagement_rate) : 0,
-      ending_type,
-    });
-    resStatusData(res, "success", "Offer created successfully", offer);
+    baseOfferPayload.valid = {
+      start: startDate,
+      end: endDate,
+    };
   }
+
+  const offer = await OfferModel.create(baseOfferPayload);
+  resStatusData(res, "success", "Offer created successfully", offer);
 };
 export const createOfferByBusiness = async (
   req: Request | any,
@@ -2155,7 +2147,7 @@ export const createOfferByBusiness = async (
     offering,
     offer_type,
     offDays,
-    // restro_type,
+    restro_type,
     creator_requirement,
     valid,
     business_id: req_business_id,
@@ -2173,9 +2165,17 @@ export const createOfferByBusiness = async (
     engagement_rate,
   } = req.body;
 
-  const targetBusinessId = (req_business_id && typeof req_business_id === "string" && req_business_id.trim() !== "")
-    ? req_business_id.trim()
-    : req.user._id;
+  const rawBusinessId = Array.isArray(req_business_id) ? req_business_id[0] : req_business_id;
+  const trimmedReqBusinessId = typeof rawBusinessId === "string" ? rawBusinessId.trim() : "";
+  const hasValidReqBusinessId =
+    trimmedReqBusinessId !== "" && mongoose.Types.ObjectId.isValid(trimmedReqBusinessId);
+
+  if (req.user.userType === "admin" && !hasValidReqBusinessId) {
+    resStatus(res, "false", "Valid business_id is required.");
+    return;
+  }
+
+  const targetBusinessId = hasValidReqBusinessId ? trimmedReqBusinessId : req.user._id;
 
   const business_id = new mongoose.Types.ObjectId(targetBusinessId);
   const adminId = req.user.userType === "admin" ? req.user._id : undefined;
@@ -2357,7 +2357,7 @@ export const createOfferByBusiness = async (
         // },
         address: locations,
         min_follower,
-        // restro_type,
+        ...(restro_type ? { restro_type } : {}),
         hashtags,
         content_delivery,
         content_guidelines,
@@ -2458,12 +2458,7 @@ export const createOfferByBusiness = async (
         instagram_reel,
         timeId,
         tags,
-        // restro_type,
-        // address:{
-        //   type: parsedLocation.type,
-        //   coordinates: parsedLocation.coordinates,
-        //   address: parsedLocation.address,
-        // },
+        ...(restro_type ? { restro_type } : {}),
         address: locations,
         hashtags,
         content_delivery,
@@ -3468,6 +3463,10 @@ export const editOffer = async (
     const startDate = new Date(parsedvalid.start);
     const endDate = new Date(parsedvalid.end);
     const combinedMedia = [...(existingOffer.media || []), ...mediaFiles];
+    const resolvedEditBusinessId =
+      typeof business_id === "string" && mongoose.Types.ObjectId.isValid(business_id.trim())
+        ? new mongoose.Types.ObjectId(business_id.trim())
+        : existingOffer.business_id;
     const updatedOffer = await OfferModel.findByIdAndUpdate(
       offerId,
       {
@@ -3487,7 +3486,7 @@ export const editOffer = async (
         },
         min_follower,
         engagement_rate: engagement_rate !== undefined && engagement_rate !== "" ? Number(engagement_rate) : 0,
-        business_id,
+        business_id: resolvedEditBusinessId,
         instagram_reel,
         timeId,
         tags,
@@ -3764,7 +3763,14 @@ export const Feedback = async (
   res: Response
 ): Promise<void> => {
   const userId = req.user._id;
-  const { bookingId, appFeedback, restroFeedback, contentLink } = req.body;
+  const { bookingId, appFeedback, restroFeedback } = req.body;
+  // Accept the content link under common key variants and as a string or an array of links
+  const rawContentLink =
+    req.body.contentLink ?? req.body.content_link ?? req.body.contentLinks ?? req.body.contentlink;
+  const contentLink = (Array.isArray(rawContentLink) ? rawContentLink : [rawContentLink])
+    .filter((l: any) => typeof l === "string" && l.trim() !== "")
+    .map((l: string) => l.trim())
+    .join("\n");
   if (!bookingId) {
     resStatus(res, "false", "Booking ID is required.");
     return;
@@ -3895,7 +3901,7 @@ export const adminFeedback = async (req: Request | any, res: Response) => {
           bookingId: 1,
           restroFeedback: 1,
           appFeedback: 1,
-          contentLink: 1,
+          contentLink: { $ifNull: ["$contentLink", "$content_link"] },
           createdAt: 1,
           "user.firstName": 1,
           "user.lastName": 1,

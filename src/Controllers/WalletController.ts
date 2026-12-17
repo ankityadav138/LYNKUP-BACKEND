@@ -6,13 +6,8 @@ import OfferModel from "../Models/offerModal";
 import { resStatusData } from "../Responses/Response";
 import { invoiceService } from "../Services/InvoiceService";
 import { processAllWalletReleases, releaseLockedAmountForOffer } from "../Services/WalletReleaseService";
-import Razorpay from "razorpay";
+import axios from "axios";
 import crypto from "crypto";
-
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID!,
-  key_secret: process.env.RAZORPAY_KEY_SECRET!,
-});
 
 const MINIMUM_OFFER_AMOUNT = 20000;
 
@@ -99,12 +94,24 @@ export const createRechargeOrder = async (req: Request, res: Response) => {
   try {
     const userId = (req as any).user._id;
     const { amount } = req.body;
+    const numericAmount = Number(amount);
 
-    if (!amount || amount < 100) {
+    if (!Number.isFinite(numericAmount) || numericAmount < 100) {
       return resStatusData(
         res,
         "error",
         "Amount must be at least ₹100",
+        null
+      );
+    }
+
+    const keyId = process.env.RAZORPAY_KEY_ID?.trim();
+    const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+    if (!keyId || !keySecret) {
+      return resStatusData(
+        res,
+        "error",
+        "Razorpay credentials are not configured on the server.",
         null
       );
     }
@@ -120,21 +127,34 @@ export const createRechargeOrder = async (req: Request, res: Response) => {
       });
     }
 
-    // Create Razorpay order
-    const razorpayOrder = await razorpay.orders.create({
-      amount: amount * 100, // Convert to paise
-      currency: "INR",
-      receipt: `rc_${userId.toString().slice(-6)}_${Date.now()}`,
-    });
+    // Create Razorpay order directly via REST API so network/DNS errors aren't masked by SDK's normalizeError
+    const { data: razorpayOrder } = await axios.post(
+      "https://api.razorpay.com/v1/orders",
+      {
+        amount: Math.round(numericAmount * 100), // Convert to paise
+        currency: "INR",
+        receipt: `rc_${userId.toString().slice(-6)}_${Date.now()}`,
+      },
+      {
+        auth: {
+          username: keyId,
+          password: keySecret,
+        },
+        headers: {
+          "Content-Type": "application/json",
+        },
+        timeout: 15000,
+      }
+    );
 
     // Create pending transaction
     const transaction = await WalletTransaction.create({
       wallet_id: wallet._id,
       user_id: userId,
       type: "credit",
-      amount: amount,
+      amount: numericAmount,
       status: "pending",
-      description: `Wallet recharge of ₹${amount}`,
+      description: `Wallet recharge of ₹${numericAmount}`,
       reference_type: "recharge",
       razorpay_order_id: razorpayOrder.id,
       balance_before: wallet.total_balance,
@@ -143,13 +163,32 @@ export const createRechargeOrder = async (req: Request, res: Response) => {
 
     return resStatusData(res, "success", "Order created successfully", {
       order_id: razorpayOrder.id,
-      amount: amount,
+      amount: numericAmount,
       currency: "INR",
       transaction_id: transaction._id,
     });
   } catch (error: any) {
-    console.error("Create recharge order error:", error);
-    return resStatusData(res, "error", error.message, null);
+    console.error("Create recharge order error:", {
+      code: error?.code,
+      status: error?.response?.status,
+      data: error?.response?.data,
+      message: error?.message,
+    });
+
+    let errorMessage = error?.message || "Failed to create recharge order";
+    if (error?.response?.data?.error?.description) {
+      errorMessage = error.response.data.error.description;
+    } else if (
+      error?.code === "ENOTFOUND" ||
+      error?.code === "EAI_AGAIN" ||
+      error?.code === "ECONNREFUSED" ||
+      error?.code === "ETIMEDOUT" ||
+      error?.code === "ECONNRESET"
+    ) {
+      errorMessage = `Unable to reach Razorpay (${error.code}: ${error.message}). Please check your internet/DNS/VPN connection.`;
+    }
+
+    return resStatusData(res, "error", errorMessage, null);
   }
 };
 
@@ -166,10 +205,20 @@ export const verifyRecharge = async (req: Request, res: Response) => {
       amount,
     } = req.body;
 
+    const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+    if (!keySecret) {
+      return resStatusData(
+        res,
+        "error",
+        "Razorpay credentials are not configured on the server.",
+        null
+      );
+    }
+
     // Verify signature
     const body = razorpay_order_id + "|" + razorpay_payment_id;
     const expectedSignature = crypto
-      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET!)
+      .createHmac("sha256", keySecret)
       .update(body.toString())
       .digest("hex");
 
